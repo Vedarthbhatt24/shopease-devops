@@ -1,0 +1,82 @@
+---
+# ShopEase - Deploy Playbook
+# Deploys Node.js app and runs it via PM2
+# Usage: ansible-playbook ansible/deploy.yml -i ansible/inventory/hosts.ini
+
+- name: Deploy ShopEase Node.js Application
+  hosts: appserver
+  become: yes
+
+  vars:
+    app_dir: /opt/shopease
+    app_port: 3000
+    app_user: ubuntu
+
+  tasks:
+
+    - name: Stop existing app (if running)
+      shell: pm2 stop shopease || true
+      become_user: "{{ app_user }}"
+      ignore_errors: yes
+
+    - name: Remove old app files
+      file:
+        path: "{{ app_dir }}"
+        state: absent
+
+    - name: Create fresh app directory
+      file:
+        path: "{{ app_dir }}"
+        state: directory
+        owner: "{{ app_user }}"
+        group: "{{ app_user }}"
+        mode: '0755'
+
+    - name: Copy app zip to server
+      copy:
+        src: dist/shopease-1.0.0.zip
+        dest: /tmp/shopease.zip
+
+    - name: Extract app zip
+      unarchive:
+        src: /tmp/shopease.zip
+        dest: "{{ app_dir }}"
+        remote_src: yes
+        owner: "{{ app_user }}"
+        group: "{{ app_user }}"
+
+    - name: Install Node.js dependencies
+      npm:
+        path: "{{ app_dir }}"
+        production: yes
+      become_user: "{{ app_user }}"
+
+    - name: Start app with PM2
+      shell: |
+        cd {{ app_dir }}
+        pm2 start server.js --name shopease --env production
+        pm2 save
+      become_user: "{{ app_user }}"
+      environment:
+        PORT: "{{ app_port }}"
+        NODE_ENV: production
+
+    - name: Open firewall port 3000
+      ufw:
+        rule: allow
+        port: "{{ app_port }}"
+        proto: tcp
+
+    - name: Wait for app to start
+      wait_for:
+        host: localhost
+        port: "{{ app_port }}"
+        timeout: 30
+
+    - name: Deployment complete
+      debug:
+        msg: |
+          ShopEase deployed successfully!
+          Store  : http://{{ ansible_host }}:{{ app_port }}/
+          Admin  : http://{{ ansible_host }}:{{ app_port }}/admin
+          Login  : admin / admin123

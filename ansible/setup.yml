@@ -1,0 +1,59 @@
+---
+# ShopEase - Server Setup Playbook
+# Run ONCE to install Node.js + PM2 on the app server
+# Usage: ansible-playbook ansible/setup.yml -i ansible/inventory/hosts.ini
+
+- name: Setup ShopEase App Server
+  hosts: appserver
+  become: yes
+
+  tasks:
+
+    - name: Update apt cache
+      apt:
+        update_cache: yes
+
+    - name: Install required packages
+      apt:
+        name:
+          - curl
+          - git
+          - unzip
+          - build-essential
+        state: present
+
+    - name: Install Node.js 18 via NodeSource
+      shell: |
+        curl -fsSL https://deb.nodesource.com/setup_20.x | bash -
+        apt-get install -y nodejs
+      args:
+        creates: /usr/bin/node
+
+    - name: Verify Node.js version
+      command: node -v
+      register: node_version
+
+    - name: Print Node version
+      debug:
+        msg: "Node.js version: {{ node_version.stdout }}"
+
+    - name: Install PM2 globally (process manager)
+      npm:
+        name: pm2
+        global: yes
+
+    - name: Create app directory
+      file:
+        path: /opt/shopease
+        state: directory
+        owner: ubuntu
+        group: ubuntu
+        mode: '0755'
+
+    - name: Setup PM2 to start on boot
+      shell: pm2 startup systemd -u ubuntu --hp /home/ubuntu
+      ignore_errors: yes
+
+    - name: Setup complete
+      debug:
+        msg: "Server ready! Run deploy.yml to deploy the app."

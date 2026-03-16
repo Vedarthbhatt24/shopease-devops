@@ -1,0 +1,137 @@
+pipeline {
+    agent any
+
+    environment {
+        APP_NAME    = 'shopease'
+        APP_VERSION = '1.0.0'
+        NODE_HOME   = tool name: 'NodeJS-20', type: 'nodejs'
+    }
+
+    tools {
+        nodejs 'NodeJS-20'
+    }
+
+    stages {
+
+        stage('Checkout') {
+            steps {
+                echo '==> Checking out source code...'
+                checkout scm
+            }
+        }
+
+        stage('Install Dependencies') {
+            steps {
+                dir('app') {
+                    echo '==> Installing Node.js dependencies...'
+                    sh 'npm install'
+                }
+            }
+        }
+
+        stage('Unit Tests') {
+            steps {
+                dir('app') {
+                    echo '==> Running unit tests...'
+                    sh 'npm test'
+                }
+            }
+            post {
+                always {
+                    junit allowEmptyResults: true, testResults: 'app/junit.xml'
+                }
+            }
+        }
+
+        stage('SonarQube Analysis') {
+            steps {
+                dir('app') {
+                    echo '==> Running SonarQube code analysis...'
+                    withSonarQubeEnv('SonarQube') {
+                        sh '''
+                            npx sonar-scanner \
+                              -Dsonar.projectKey=shopease \
+                              -Dsonar.projectName="ShopEase E-Commerce" \
+                              -Dsonar.projectVersion=1.0.0 \
+                              -Dsonar.sources=. \
+                              -Dsonar.exclusions=node_modules/**,tests/**,coverage/** \
+                              -Dsonar.javascript.lcov.reportPaths=coverage/lcov.info
+                        '''
+                    }
+                }
+            }
+        }
+
+        stage('Quality Gate') {
+            steps {
+                echo '==> Waiting for SonarQube Quality Gate...'
+                timeout(time: 3, unit: 'MINUTES') {
+                    waitForQualityGate abortPipeline: true
+                }
+            }
+        }
+
+        stage('Package Artifact') {
+            steps {
+                dir('app') {
+                    echo '==> Packaging application...'
+                    sh '''
+                        mkdir -p ../dist
+                        zip -r ../dist/shopease-${APP_VERSION}.zip . \
+                          --exclude "node_modules/*" \
+                          --exclude "coverage/*" \
+                          --exclude "*.test.js"
+                    '''
+                }
+                echo '==> Package created: dist/shopease-${APP_VERSION}.zip'
+            }
+        }
+
+        stage('Publish to Nexus') {
+            steps {
+                echo '==> Publishing artifact to Nexus...'
+                nexusArtifactUploader(
+                    nexusVersion: 'nexus3',
+                    protocol: 'http',
+                    nexusUrl: 'localhost:8081',
+                    groupId: 'com.vedu',
+                    version: "${APP_VERSION}",
+                    repository: 'shopease-releases',
+                    credentialsId: 'nexus-credentials',
+                    artifacts: [[
+                        artifactId: 'shopease',
+                        classifier: '',
+                        file: "dist/shopease-${APP_VERSION}.zip",
+                        type: 'zip'
+                    ]]
+                )
+            }
+        }
+
+        stage('Deploy to IIS') {
+            steps {
+                echo '==> Deploying to Windows Server 2022 IIS via Ansible...'
+                sh 'ansible-playbook ansible/deploy-iis.yml -i ansible/inventory/hosts-windows.ini -v'
+            }
+        }
+
+    }
+
+    post {
+        success {
+            echo '=========================================='
+            echo '  BUILD SUCCESS!'
+            echo '  ShopEase deployed successfully.'
+            echo '  App URL: http://192.168.56.102/'
+            echo '=========================================='
+        }
+        failure {
+            echo '=========================================='
+            echo '  BUILD FAILED - Check logs above.'
+            echo '=========================================='
+        }
+        always {
+            cleanWs()
+        }
+    }
+}

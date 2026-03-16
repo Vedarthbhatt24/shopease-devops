@@ -1,0 +1,149 @@
+---
+# ShopEase - Windows Server 2022 + IIS Deployment
+# Deploys Node.js app under IIS using HttpPlatformHandler
+#
+# How it works:
+#   IIS (port 80) → HttpPlatformHandler → starts Node.js automatically
+#   No PM2 needed — IIS manages the Node.js process
+#
+# Run: ansible-playbook ansible/deploy-iis.yml -i ansible/inventory/hosts-windows.ini
+
+- name: Deploy ShopEase Node.js on Windows Server 2022 IIS
+  hosts: windows
+  vars:
+    app_name: shopease
+    app_dir: 'C:\inetpub\shopease'
+    node_path: 'C:\Program Files\nodejs\node.exe'
+    iis_site_name: ShopEase
+    iis_port: 80
+
+  tasks:
+
+    # ── 1. Install IIS ────────────────────────────────────────────────────
+    - name: Install IIS Web Server
+      win_feature:
+        name:
+          - Web-Server
+          - Web-Static-Content
+          - Web-Default-Doc
+          - Web-Http-Errors
+          - Web-Http-Logging
+          - Web-Mgmt-Console
+          - Web-CGI
+        state: present
+      register: iis_install
+
+    - name: Reboot if IIS install needs it
+      win_reboot:
+      when: iis_install.reboot_required
+
+    # ── 2. Download and Install HttpPlatformHandler ───────────────────────
+    - name: Download HttpPlatformHandler 1.12
+      win_get_url:
+        url: https://download.microsoft.com/download/1/2/8/128E2E22-C1B9-44A4-BE2A-5859ED1D4592/httpPlatformHandler_amd64.msi
+        dest: 'C:\Windows\Temp\httpPlatformHandler.msi'
+
+    - name: Install HttpPlatformHandler
+      win_package:
+        path: 'C:\Windows\Temp\httpPlatformHandler.msi'
+        state: present
+
+    # ── 3. Install Node.js 24 LTS on Windows Server ───────────────────────
+    - name: Download Node.js 24 LTS installer
+      win_get_url:
+        url: https://nodejs.org/dist/latest-v24.x/node-v24.0.0-x64.msi
+        dest: 'C:\Windows\Temp\nodejs.msi'
+
+    - name: Install Node.js 24
+      win_package:
+        path: 'C:\Windows\Temp\nodejs.msi'
+        state: present
+        arguments: /qn
+
+    # ── 4. Create app directory ───────────────────────────────────────────
+    - name: Create app directory
+      win_file:
+        path: "{{ app_dir }}"
+        state: directory
+
+    - name: Create logs directory
+      win_file:
+        path: "{{ app_dir }}\\logs"
+        state: directory
+
+    # ── 5. Copy and extract app ───────────────────────────────────────────
+    - name: Copy app ZIP to server
+      win_copy:
+        src: dist/shopease-1.0.0.zip
+        dest: 'C:\Windows\Temp\shopease.zip'
+
+    - name: Extract app ZIP
+      win_unzip:
+        src: 'C:\Windows\Temp\shopease.zip'
+        dest: "{{ app_dir }}"
+        delete_archive: no
+
+    # ── 6. Install Node dependencies ──────────────────────────────────────
+    - name: Install npm dependencies (production only)
+      win_shell: |
+        cd "{{ app_dir }}"
+        npm install --omit=dev
+      environment:
+        PATH: 'C:\Program Files\nodejs;{{ ansible_env.PATH }}'
+
+    # ── 7. Setup IIS Site ─────────────────────────────────────────────────
+    - name: Remove Default IIS website
+      win_iis_website:
+        name: "Default Web Site"
+        state: absent
+      ignore_errors: yes
+
+    - name: Create ShopEase IIS Application Pool
+      win_iis_webapppool:
+        name: "{{ iis_site_name }}Pool"
+        state: started
+        attributes:
+          managedRuntimeVersion: ''
+          enable32BitAppOnWin64: false
+
+    - name: Create ShopEase IIS Website
+      win_iis_website:
+        name: "{{ iis_site_name }}"
+        state: started
+        port: "{{ iis_port }}"
+        physical_path: "{{ app_dir }}"
+        application_pool: "{{ iis_site_name }}Pool"
+
+    # ── 8. Set folder permissions for IIS ────────────────────────────────
+    - name: Give IIS_IUSRS permission on app folder
+      win_acl:
+        path: "{{ app_dir }}"
+        user: IIS_IUSRS
+        rights: FullControl
+        type: allow
+        state: present
+
+    # ── 9. Open Firewall ──────────────────────────────────────────────────
+    - name: Open port 80 in Windows Firewall
+      win_firewall_rule:
+        name: "ShopEase HTTP Port 80"
+        localport: 80
+        action: allow
+        direction: in
+        protocol: tcp
+        state: present
+        enabled: yes
+
+    # ── 10. Restart IIS ───────────────────────────────────────────────────
+    - name: Restart IIS
+      win_shell: iisreset /restart
+
+    # ── 11. Done ──────────────────────────────────────────────────────────
+    - name: Deployment complete
+      debug:
+        msg: |
+          ShopEase deployed on IIS successfully!
+          Store  : http://{{ ansible_host }}/
+          Admin  : http://{{ ansible_host }}/admin
+          Login  : admin / admin123
+          Logs   : {{ app_dir }}\logs\node.log
