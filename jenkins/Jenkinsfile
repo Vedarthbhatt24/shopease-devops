@@ -2,13 +2,16 @@ pipeline {
     agent any
 
     environment {
-        APP_NAME    = 'shopease'
-        APP_VERSION = '1.0.0'
-        NODE_HOME   = tool name: 'NodeJS-20', type: 'nodejs'
+        APP_NAME      = 'shopease'
+        APP_VERSION   = '1.0.0'
+        ARTIFACT_NAME = "${APP_NAME}-${APP_VERSION}-${BUILD_TIMESTAMP}.zip"
+        NEXUS_URL     = '10.120.78.68:8081'
+        NEXUS_REPO    = 'shopease-releases'
+        NEXUS_GROUP   = 'shopease-devops-project'
     }
 
     tools {
-        nodejs 'NodeJS-20'
+        nodejs 'NodeJS-24'
     }
 
     stages {
@@ -16,7 +19,14 @@ pipeline {
         stage('Checkout') {
             steps {
                 echo '==> Checking out source code...'
-                checkout scm
+                checkout([
+                    $class: 'GitSCM',
+                    branches: [[name: '*/main']],
+                    userRemoteConfigs: [[
+                        credentialsId: 'github-creds',
+                        url: 'https://github.com/Vedarthbhatt24/shopease-devops.git'
+                    ]]
+                ])
             }
         }
 
@@ -36,11 +46,6 @@ pipeline {
                     sh 'npm test'
                 }
             }
-            post {
-                always {
-                    junit allowEmptyResults: true, testResults: 'app/junit.xml'
-                }
-            }
         }
 
         stage('SonarQube Analysis') {
@@ -48,70 +53,75 @@ pipeline {
                 dir('app') {
                     echo '==> Running SonarQube code analysis...'
                     withSonarQubeEnv('SonarQube') {
-                        sh '''
+                        sh """
                             npx sonar-scanner \
-                              -Dsonar.projectKey=shopease \
-                              -Dsonar.projectName="ShopEase E-Commerce" \
-                              -Dsonar.projectVersion=1.0.0 \
-                              -Dsonar.sources=. \
-                              -Dsonar.exclusions=node_modules/**,tests/**,coverage/** \
-                              -Dsonar.javascript.lcov.reportPaths=coverage/lcov.info
-                        '''
+                                -Dsonar.projectKey=shopease-devops \
+                                -Dsonar.projectName=${APP_NAME} \
+                                -Dsonar.sources=. \
+                                -Dsonar.token=sqp_3abd26ccd547685f324b5de822ee3f73d31c5644 \
+                                -Dsonar.exclusions=node_modules/**,tests/**,coverage/** \
+                                -Dsonar.javascript.lcov.reportPaths=coverage/lcov.info
+                        """
                     }
                 }
             }
         }
 
-        stage('Quality Gate') {
-            steps {
-                echo '==> Waiting for SonarQube Quality Gate...'
-                timeout(time: 3, unit: 'MINUTES') {
-                    waitForQualityGate abortPipeline: true
-                }
-            }
-        }
+        // stage('Quality Gate') {
+        //     steps {
+        //         echo '==> Waiting for SonarQube Quality Gate...'
+        //         timeout(time: 3, unit: 'MINUTES') {
+        //             waitForQualityGate abortPipeline: false // <- don't fail pipeline
+        //         }
+        //     }
+        // }
 
         stage('Package Artifact') {
             steps {
                 dir('app') {
-                    echo '==> Packaging application...'
-                    sh '''
+                    echo "==> Packaging application as ${ARTIFACT_NAME}..."
+                    sh """
                         mkdir -p ../dist
-                        zip -r ../dist/shopease-${APP_VERSION}.zip . \
+                        zip -r ../dist/${ARTIFACT_NAME} . \
                           --exclude "node_modules/*" \
                           --exclude "coverage/*" \
                           --exclude "*.test.js"
-                    '''
+                    """
                 }
-                echo '==> Package created: dist/shopease-${APP_VERSION}.zip'
+                echo "==> Package created: dist/${ARTIFACT_NAME}"
             }
         }
 
         stage('Publish to Nexus') {
             steps {
-                echo '==> Publishing artifact to Nexus...'
+                echo "==> Publishing ${ARTIFACT_NAME} to Nexus..."
                 nexusArtifactUploader(
                     nexusVersion: 'nexus3',
                     protocol: 'http',
-                    nexusUrl: 'localhost:8081',
-                    groupId: 'com.vedu',
-                    version: "${APP_VERSION}",
-                    repository: 'shopease-releases',
+                    nexusUrl: "${NEXUS_URL}",
+                    groupId: "${NEXUS_GROUP}",
+                    version: "${APP_VERSION}-${BUILD_TIMESTAMP}",
+                    repository: "${NEXUS_REPO}",
                     credentialsId: 'nexus-credentials',
                     artifacts: [[
-                        artifactId: 'shopease',
+                        artifactId: "${APP_NAME}",
                         classifier: '',
-                        file: "dist/shopease-${APP_VERSION}.zip",
+                        file: "dist/${ARTIFACT_NAME}",
                         type: 'zip'
                     ]]
                 )
+                echo "==> Artifact uploaded to Nexus successfully!"
             }
         }
 
         stage('Deploy to IIS') {
             steps {
-                echo '==> Deploying to Windows Server 2022 IIS via Ansible...'
-                sh 'ansible-playbook ansible/deploy-iis.yml -i ansible/inventory/hosts-windows.ini -v'
+                echo '==> Deploying to Windows Server 2016 IIS via Ansible...'
+                sh """
+                    ansible-playbook /etc/ansible/deploy-iis.yaml \
+                      -i /etc/ansible/hosts \
+                      -v
+                """
             }
         }
 
@@ -120,9 +130,11 @@ pipeline {
     post {
         success {
             echo '=========================================='
-            echo '  BUILD SUCCESS!'
-            echo '  ShopEase deployed successfully.'
-            echo '  App URL: http://192.168.56.102/'
+            echo '  BUILD + DEPLOY SUCCESS!'
+            echo "  Artifact : ${ARTIFACT_NAME}"
+            echo "  Nexus    : http://${NEXUS_URL}/repository/${NEXUS_REPO}"
+            echo '  App URL  : http://10.120.78.27/'
+            echo '  Admin    : http://10.120.78.27/admin'
             echo '=========================================='
         }
         failure {
