@@ -1,25 +1,22 @@
 ---
-# ShopEase - Windows Server 2022 + IIS Deployment
-# Deploys Node.js app under IIS using HttpPlatformHandler
-#
-# How it works:
-#   IIS (port 80) → HttpPlatformHandler → starts Node.js automatically
-#   No PM2 needed — IIS manages the Node.js process
-#
-# Run: ansible-playbook ansible/deploy-iis.yml -i ansible/inventory/hosts-windows.ini
-
-- name: Deploy ShopEase Node.js on Windows Server 2022 IIS
+- name: Deploy ShopEase Node.js on Windows Server 2016 IIS
   hosts: windows
+
   vars:
-    app_name: shopease
-    app_dir: 'C:\inetpub\shopease'
-    node_path: 'C:\Program Files\nodejs\node.exe'
-    iis_site_name: ShopEase
+    nexus_base_url: "http://10.120.78.68:8081/service/rest/v1/search/assets/download"
+    repo: "shopease-releases"
+    group: "shopease-devops-project"
+    project_name: "shopease"
+    nexus_url: "{{ nexus_base_url }}?sort=version&direction=desc&repository={{ repo }}&group={{ group }}&name={{ project_name }}"
+
+    artifact_download_dir: 'C:\artifacts'
+    site_name: "ShopEase"
+    iis_site_root: 'C:\inetpub\wwwroot\ShopEase'
+    webconfig_path: 'C:\inetpub\wwwroot\ShopEase\web.config'
     iis_port: 80
 
   tasks:
 
-    # ── 1. Install IIS ────────────────────────────────────────────────────
     - name: Install IIS Web Server
       win_feature:
         name:
@@ -37,95 +34,137 @@
       win_reboot:
       when: iis_install.reboot_required
 
-    # ── 2. Download and Install HttpPlatformHandler ───────────────────────
-    - name: Download HttpPlatformHandler 1.12
-      win_get_url:
-        url: https://download.microsoft.com/download/1/2/8/128E2E22-C1B9-44A4-BE2A-5859ED1D4592/httpPlatformHandler_amd64.msi
-        dest: 'C:\Windows\Temp\httpPlatformHandler.msi'
-
-    - name: Install HttpPlatformHandler
-      win_package:
-        path: 'C:\Windows\Temp\httpPlatformHandler.msi'
-        state: present
-
-    # ── 3. Install Node.js 24 LTS on Windows Server ───────────────────────
-    - name: Download Node.js 24 LTS installer
-      win_get_url:
-        url: https://nodejs.org/dist/latest-v24.x/node-v24.0.0-x64.msi
-        dest: 'C:\Windows\Temp\nodejs.msi'
-
-    - name: Install Node.js 24
-      win_package:
-        path: 'C:\Windows\Temp\nodejs.msi'
-        state: present
-        arguments: /qn
-
-    # ── 4. Create app directory ───────────────────────────────────────────
-    - name: Create app directory
-      win_file:
-        path: "{{ app_dir }}"
+    - name: Ensure artifact download directory exists
+      ansible.windows.win_file:
+        path: "{{ artifact_download_dir }}"
         state: directory
 
-    - name: Create logs directory
-      win_file:
-        path: "{{ app_dir }}\\logs"
+    - name: Ensure IIS site root exists
+      ansible.windows.win_file:
+        path: "{{ iis_site_root }}"
         state: directory
 
-    # ── 5. Copy and extract app ───────────────────────────────────────────
-    - name: Copy app ZIP to server
-      win_copy:
-        src: dist/shopease-1.0.0.zip
-        dest: 'C:\Windows\Temp\shopease.zip'
+    - name: Ensure logs directory exists
+      ansible.windows.win_file:
+        path: "{{ iis_site_root }}\\logs"
+        state: directory
 
-    - name: Extract app ZIP
-      win_unzip:
-        src: 'C:\Windows\Temp\shopease.zip'
-        dest: "{{ app_dir }}"
-        delete_archive: no
+    - name: Check if web.config exists
+      ansible.windows.win_stat:
+        path: "{{ webconfig_path }}"
+      register: webconfig_check
 
-    # ── 6. Install Node dependencies ──────────────────────────────────────
-    - name: Install npm dependencies (production only)
-      win_shell: |
-        cd "{{ app_dir }}"
-        npm install --omit=dev
-      environment:
-        PATH: 'C:\Program Files\nodejs;{{ ansible_env.PATH }}'
+    - name: web.config found - will be preserved
+      debug:
+        msg: "web.config found at {{ webconfig_path }} - will NOT be deleted"
+      when: webconfig_check.stat.exists
 
-    # ── 7. Setup IIS Site ─────────────────────────────────────────────────
+    - name: web.config NOT found - warning only deployment continues
+      debug:
+        msg: |
+          WARNING - web.config not found at {{ webconfig_path }}
+          Deployment will continue but IIS will NOT work until
+          you manually place web.config at {{ webconfig_path }}
+          Copy it from your project: shopease-node\app\web.config
+      when: not webconfig_check.stat.exists
+
+    - name: Fetch latest artifact URL from Nexus
+      ansible.windows.win_uri:
+        url: "{{ nexus_url }}"
+        method: HEAD
+      register: response
+
+    - name: Show latest artifact URL
+      debug:
+        msg: "Latest artifact found: {{ response.response_uri }}"
+
+    - name: Download latest artifact from Nexus
+      ansible.windows.win_get_url:
+        url: "{{ response.response_uri }}"
+        dest: "{{ artifact_download_dir }}\\{{ response.response_uri | basename }}"
+        force: yes
+
+    - name: Show downloaded artifact name
+      debug:
+        msg: "Downloaded: {{ response.response_uri | basename }}"
+
     - name: Remove Default IIS website
-      win_iis_website:
+      community.windows.win_iis_website:
         name: "Default Web Site"
         state: absent
       ignore_errors: yes
 
     - name: Create ShopEase IIS Application Pool
-      win_iis_webapppool:
-        name: "{{ iis_site_name }}Pool"
+      community.windows.win_iis_webapppool:
+        name: "{{ site_name }}Pool"
         state: started
         attributes:
           managedRuntimeVersion: ''
           enable32BitAppOnWin64: false
 
     - name: Create ShopEase IIS Website
-      win_iis_website:
-        name: "{{ iis_site_name }}"
+      community.windows.win_iis_website:
+        name: "{{ site_name }}"
         state: started
         port: "{{ iis_port }}"
-        physical_path: "{{ app_dir }}"
-        application_pool: "{{ iis_site_name }}Pool"
+        physical_path: "{{ iis_site_root }}"
+        application_pool: "{{ site_name }}Pool"
 
-    # ── 8. Set folder permissions for IIS ────────────────────────────────
-    - name: Give IIS_IUSRS permission on app folder
-      win_acl:
-        path: "{{ app_dir }}"
+    - name: Stop ShopEase IIS website before deployment
+      community.windows.win_iis_website:
+        name: "{{ site_name }}"
+        state: stopped
+
+    - name: Get list of old files in site root
+      ansible.windows.win_find:
+        paths: "{{ iis_site_root }}"
+        patterns: "*"
+        file_type: file
+      register: all_files
+      ignore_errors: yes
+
+    - name: Get list of old folders in site root
+      ansible.windows.win_find:
+        paths: "{{ iis_site_root }}"
+        file_type: directory
+      register: found_dirs
+      ignore_errors: yes
+
+    - name: Remove old files and folders (keep web.config)
+      ansible.windows.win_file:
+        path: "{{ item.path }}"
+        state: absent
+      loop: "{{ all_files.files | default([]) + found_dirs.files | default([]) }}"
+      when: item.filename != 'web.config'
+
+    - name: Find downloaded artifact ZIP
+      ansible.windows.win_find:
+        paths: "{{ artifact_download_dir }}"
+        patterns: "{{ project_name }}*.zip"
+      register: found_zip
+
+    - name: Extract artifact directly into IIS site root
+      community.windows.win_unzip:
+        src: "{{ (found_zip.files | sort(attribute='path') | last).path }}"
+        dest: "{{ iis_site_root }}"
+        delete_archive: yes
+
+    - name: Install npm dependencies production only
+      ansible.windows.win_shell: |
+        $env:PATH = 'C:\Program Files\nodejs;' + $env:PATH
+        cd "{{ iis_site_root }}"
+        npm install --omit=dev
+
+    - name: Give IIS_IUSRS full permission on site root
+      ansible.windows.win_acl:
+        path: "{{ iis_site_root }}"
         user: IIS_IUSRS
         rights: FullControl
         type: allow
         state: present
 
-    # ── 9. Open Firewall ──────────────────────────────────────────────────
     - name: Open port 80 in Windows Firewall
-      win_firewall_rule:
+      community.windows.win_firewall_rule:
         name: "ShopEase HTTP Port 80"
         localport: 80
         action: allow
@@ -134,16 +173,31 @@
         state: present
         enabled: yes
 
-    # ── 10. Restart IIS ───────────────────────────────────────────────────
-    - name: Restart IIS
-      win_shell: iisreset /restart
+    - name: Start ShopEase IIS website
+      community.windows.win_iis_website:
+        name: "{{ site_name }}"
+        state: started
 
-    # ── 11. Done ──────────────────────────────────────────────────────────
+    - name: Restart IIS
+      ansible.windows.win_shell: iisreset /restart
+
+    - name: Reminder if web.config missing
+      debug:
+        msg: |
+          ACTION REQUIRED - Place web.config manually at:
+          {{ webconfig_path }}
+          Copy from your project: shopease-node\app\web.config
+          Then run: iisreset /restart
+      when: not webconfig_check.stat.exists
+
     - name: Deployment complete
       debug:
         msg: |
-          ShopEase deployed on IIS successfully!
-          Store  : http://{{ ansible_host }}/
-          Admin  : http://{{ ansible_host }}/admin
-          Login  : admin / admin123
-          Logs   : {{ app_dir }}\logs\node.log
+          ShopEase deployed successfully!
+          Artifact  : {{ response.response_uri | basename }}
+          IIS Root  : {{ iis_site_root }}
+          web.config: {{ "PRESENT - OK" if webconfig_check.stat.exists else "MISSING - Place manually!" }}
+          Store     : http://{{ ansible_host }}/
+          Admin     : http://{{ ansible_host }}/admin
+          Login     : admin / admin123
+          Logs      : {{ iis_site_root }}\logs\node.log
